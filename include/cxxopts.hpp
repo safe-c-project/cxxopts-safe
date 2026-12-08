@@ -2165,8 +2165,8 @@ using OptionMap = std::unordered_map<std::string, std::shared_ptr<const OptionDe
 using PositionalList = std::vector<std::string>;
 using PositionalListIterator = PositionalList::const_iterator;
 
-// Parses against copies of the options and positional list (a view class may own nothing, and the parse state
-// below is owned). It parses a vector of the arguments; the argc/argv forms copy them into one first.
+// Parses against copies of the options and positional list: a view class may own nothing (safe-cxx/asks/04),
+// and the parse state below is owned. It parses a vector of the arguments; argc/argv are copied into one.
 class OptionParser
 {
   public:
@@ -2452,13 +2452,14 @@ class Options
   std::shared_ptr<OptionMap> m_options;
 
   // Copies of an Options share its option map (upstream's behaviour, kept), so adding an option changes an
-  // object other shared_ptrs own, which checked code may not do. Only add_one_option calls this, and no
-  // reference into the map is held while it runs: OptionParser borrows the map only during parse().
+  // object other shared_ptrs own, which checked code may not do. add_one_option adds through it and parse()
+  // copies the map from it; neither keeps a reference into the map past the call.
   CXXOPTS_UNSAFE OptionMap&
   options_map() CXXOPTS_LIFETIMEBOUND
   {
     return *m_options;
   }
+
   std::vector<std::string> m_positional{};
   std::unordered_set<std::string> m_positional_set{};
 
