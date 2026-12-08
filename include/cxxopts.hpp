@@ -38,6 +38,7 @@ THE SOFTWARE.
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -60,6 +61,54 @@ THE SOFTWARE.
 #else
 #define CXXOPTS_LINKONCE_CONST
 #define CXXOPTS_LINKONCE
+#endif
+
+// Safe C++ (-fsafe-cxx): std::regex is not on its library list, so a checked build uses the regex-free parser,
+// which upstream builds and tests as CXXOPTS_NO_REGEX.
+#if defined(__SAFE_CXX__) && !defined(CXXOPTS_NO_REGEX)
+#  define CXXOPTS_NO_REGEX true
+#endif
+
+// CXXOPTS_UNSAFE marks the few functions whose bodies Safe C++ does not check (each says why it is safe),
+// CXXOPTS_UNSAFE_CLASS a trusted class, CXXOPTS_LIFETIMEBOUND what a returned reference borrows, CXXOPTS_VIEW a
+// class that holds a borrow (a view class: the checker keeps it from outliving what it borrows). All are empty
+// outside -fsafe-cxx.
+#if defined(__SAFE_CXX__)
+#  define CXXOPTS_UNSAFE __unsafe
+#  define CXXOPTS_LIFETIMEBOUND [[clang::lifetimebound]]
+#  define CXXOPTS_VIEW [[gsl::Pointer]]
+#  define CXXOPTS_UNSAFE_CLASS __unsafe
+#else
+#  define CXXOPTS_UNSAFE
+#  define CXXOPTS_LIFETIMEBOUND
+#  define CXXOPTS_VIEW
+#  define CXXOPTS_UNSAFE_CLASS
+#endif
+
+// Safe C++ wants every scalar field to have a default. Before C++14 a default makes a struct no longer an
+// aggregate, so the brace-initialized structs get theirs only where the checker needs them.
+#if defined(__SAFE_CXX__)
+#  define CXXOPTS_AGGREGATE_DEFAULT(v) = v
+#else
+#  define CXXOPTS_AGGREGATE_DEFAULT(v)
+#endif
+
+// Separate compilation. By default this header is self-contained. A program may instead compile the
+// out-of-class definitions at the end of it once, in one file that defines CXXOPTS_COMPILED
+// (safe-cxx/cxxopts.cpp), and define CXXOPTS_DECLARATIONS_ONLY in every other file. The Safe C++ build does
+// this so the parser and help code that runs is the checked copy. The help formatting helpers then have
+// external linkage, so a file that only has the declarations can still call wrap_text.
+#if defined(CXXOPTS_COMPILED)
+#  define CXXOPTS_INLINE
+#else
+#  define CXXOPTS_INLINE inline
+#endif
+#if defined(CXXOPTS_COMPILED) || defined(CXXOPTS_DECLARATIONS_ONLY)
+#  define CXXOPTS_HELPERS_BEGIN
+#  define CXXOPTS_HELPERS_END
+#else
+#  define CXXOPTS_HELPERS_BEGIN namespace {
+#  define CXXOPTS_HELPERS_END }
 #endif
 
 #ifndef CXXOPTS_NO_REGEX
@@ -108,7 +157,12 @@ THE SOFTWARE.
   #define CXXOPTS_NULL_DEREF_IGNORE
 #endif
 
-#if defined(__GNUC__)
+#if defined(__SAFE_CXX__)
+// Safe C++ refuses a pragma that lowers a diagnostic; the ones below only quiet GCC warnings.
+#define CXXOPTS_DIAGNOSTIC_PUSH
+#define CXXOPTS_DIAGNOSTIC_POP
+#define CXXOPTS_IGNORE_WARNING(x)
+#elif defined(__GNUC__)
 #define DO_PRAGMA(x) _Pragma(#x)
 #define CXXOPTS_DIAGNOSTIC_PUSH DO_PRAGMA(GCC diagnostic push)
 #define CXXOPTS_DIAGNOSTIC_POP DO_PRAGMA(GCC diagnostic pop)
@@ -128,7 +182,7 @@ THE SOFTWARE.
 
 namespace cxxopts {
 static constexpr struct {
-  uint8_t major, minor, patch;
+  uint8_t major CXXOPTS_AGGREGATE_DEFAULT(0), minor CXXOPTS_AGGREGATE_DEFAULT(0), patch CXXOPTS_AGGREGATE_DEFAULT(0);
 } version = {
   CXXOPTS__VERSION_MAJOR,
   CXXOPTS__VERSION_MINOR,
@@ -354,8 +408,8 @@ empty(const std::string& s)
 namespace cxxopts {
 
 namespace {
-CXXOPTS_LINKONCE_CONST std::string LQUOTE("\'");
-CXXOPTS_LINKONCE_CONST std::string RQUOTE("\'");
+CXXOPTS_LINKONCE_CONST const std::string LQUOTE("\'");
+CXXOPTS_LINKONCE_CONST const std::string RQUOTE("\'");
 } // namespace
 
 // GNU GCC with -Weffc++ will issue a warning regarding the upcoming class, we
@@ -428,6 +482,15 @@ class Value : public std::enable_shared_from_this<Value>
 
   virtual std::shared_ptr<Value>
   disable_list_delimiter() = 0;
+
+  protected:
+  // shared_from_this is not on the Safe C++ library list (safe-cxx/asks/01). It returns an owning pointer, or
+  // throws std::bad_weak_ptr when no shared_ptr owns the object, so it cannot dangle.
+  CXXOPTS_UNSAFE std::shared_ptr<Value>
+  self()
+  {
+    return shared_from_this();
+  }
 };
 
 CXXOPTS_DIAGNOSTIC_POP
@@ -633,6 +696,13 @@ struct ArguDesc {
 };
 
 #ifdef CXXOPTS_NO_REGEX
+// These read the text as the C string upstream read (up to its first NUL); c_str_at gives the terminator past
+// the end.
+inline char c_str_at(const std::string& s, std::size_t i)
+{
+  return i < s.size() ? s[i] : '\0';
+}
+
 inline IntegerDesc SplitInteger(const std::string &text)
 {
   if (text.empty())
@@ -640,20 +710,21 @@ inline IntegerDesc SplitInteger(const std::string &text)
     throw_or_mimic<exceptions::incorrect_argument_type>(text);
   }
   IntegerDesc desc;
-  const char *pdata = text.c_str();
-  if (*pdata == '-')
+  const std::string s = text.c_str();
+  std::size_t p = 0;
+  if (c_str_at(s, p) == '-')
   {
-    pdata += 1;
+    p += 1;
     desc.negative = "-";
   }
-  if (strncmp(pdata, "0x", 2) == 0)
+  if (s.substr(p).substr(0, 2) == "0x")
   {
-    pdata += 2;
+    p += 2;
     desc.base = "0x";
   }
-  if (*pdata != '\0')
+  if (c_str_at(s, p) != '\0')
   {
-    desc.value = std::string(pdata);
+    desc.value = std::string(s.substr(p));
   }
   else
   {
@@ -664,16 +735,16 @@ inline IntegerDesc SplitInteger(const std::string &text)
 
 inline bool IsTrueText(const std::string &text)
 {
-  const char *pdata = text.c_str();
-  if (*pdata == 't' || *pdata == 'T')
+  const std::string s = text.c_str();
+  if (c_str_at(s, 0) == 't' || c_str_at(s, 0) == 'T')
   {
-    pdata += 1;
-    if (*pdata == '\0' || strncmp(pdata, "rue\0", 4) == 0)
+    const std::string rest = s.substr(1);
+    if (rest.empty() || rest == "rue")
     {
       return true;
     }
   }
-  else if (strncmp(pdata, "1\0", 2) == 0)
+  else if (s == "1")
   {
     return true;
   }
@@ -682,16 +753,16 @@ inline bool IsTrueText(const std::string &text)
 
 inline bool IsFalseText(const std::string &text)
 {
-  const char *pdata = text.c_str();
-  if (*pdata == 'f' || *pdata == 'F')
+  const std::string s = text.c_str();
+  if (c_str_at(s, 0) == 'f' || c_str_at(s, 0) == 'F')
   {
-    pdata += 1;
-    if (*pdata == '\0' || strncmp(pdata, "alse\0", 5) == 0)
+    const std::string rest = s.substr(1);
+    if (rest.empty() || rest == "alse")
     {
       return true;
     }
   }
-  else if (strncmp(pdata, "0\0", 2) == 0)
+  else if (s == "0")
   {
     return true;
   }
@@ -760,54 +831,55 @@ inline OptionNames split_option_names(const std::string &text)
   return split_names;
 }
 
-inline ArguDesc ParseArgument(const char *arg, bool &matched)
+inline ArguDesc ParseArgument(const std::string &arg, bool &matched)
 {
   ArguDesc argu_desc;
-  const char *pdata = arg;
+  const std::string s = arg.c_str();
+  std::size_t p = 0;
   matched = false;
-  if (strncmp(pdata, "--", 2) == 0)
+  if (s.substr(0, 2) == "--")
   {
-    pdata += 2;
-    if (valid_option_first_char(*pdata))
+    p += 2;
+    if (valid_option_first_char(c_str_at(s, p)))
     {
-      argu_desc.arg_name.push_back(*pdata);
-      pdata += 1;
-      while (valid_option_later_char(*pdata))
+      argu_desc.arg_name.push_back(c_str_at(s, p));
+      p += 1;
+      while (valid_option_later_char(c_str_at(s, p)))
       {
-        argu_desc.arg_name.push_back(*pdata);
-        pdata += 1;
+        argu_desc.arg_name.push_back(c_str_at(s, p));
+        p += 1;
       }
       if (argu_desc.arg_name.length() > 1)
       {
-        if (*pdata == '=')
+        if (c_str_at(s, p) == '=')
         {
           argu_desc.set_value = true;
-          pdata += 1;
-          if (*pdata != '\0')
+          p += 1;
+          if (c_str_at(s, p) != '\0')
           {
-            argu_desc.value = std::string(pdata);
+            argu_desc.value = std::string(s.substr(p));
           }
           matched = true;
         }
-        else if (*pdata == '\0')
+        else if (c_str_at(s, p) == '\0')
         {
           matched = true;
         }
       }
     }
   }
-  else if (strncmp(pdata, "-", 1) == 0)
+  else if (s.substr(0, 1) == "-")
   {
-    pdata += 1;
-    if(valid_option_first_char(*pdata)) {
+    p += 1;
+    if(valid_option_first_char(c_str_at(s, p))) {
       // If we have '=' right after first alnum, its a match.
-      if(*(pdata+1) == '=') {
-        argu_desc.arg_name.push_back(*pdata);
+      if(c_str_at(s, p + 1) == '=') {
+        argu_desc.arg_name.push_back(c_str_at(s, p));
         argu_desc.set_value = true;
-        argu_desc.value = std::string(pdata+2);
+        argu_desc.value = std::string(s.substr(p + 2));
       }
       else{
-        argu_desc.arg_name = std::string(pdata);
+        argu_desc.arg_name = std::string(s.substr(p));
       }
       argu_desc.grouping = true;
       matched = true;
@@ -929,11 +1001,11 @@ inline OptionNames split_option_names(const std::string &text)
   return split_names;
 }
 
-inline ArguDesc ParseArgument(const char *arg, bool &matched)
+inline ArguDesc ParseArgument(const std::string &arg, bool &matched)
 {
   static const std::basic_regex<char> option_matcher(option_pattern);
   std::match_results<const char*> result;
-  std::regex_match(arg, result, option_matcher);
+  std::regex_match(arg.c_str(), result, option_matcher);
   matched = !result.empty();
 
   ArguDesc argu_desc;
@@ -1006,27 +1078,45 @@ check_signed_range(bool negative, U value, const std::string& text)
   SignedCheck<T, std::numeric_limits<T>::is_signed>()(negative, value, text);
 }
 
+// strtof, strtod and strtold report where they stopped through a char **, which checked code cannot form;
+// safe::parse would refuse what they accept (leading spaces, "inf", hex floats). `end` points into text's
+// buffer and does not outlive this call.
 template <typename T>
-void
-floating_point_parser(const std::string& text, T& value, T (*parser)(const char*, char**))
+CXXOPTS_UNSAFE bool
+c_strto_float(const std::string& text, T& value)
 {
-  if (text.empty())
-  {
-    throw_or_mimic<exceptions::incorrect_argument_type>(text);
-  }
-
   char* end = nullptr;
   errno = 0;
-  const auto result = parser(text.c_str(), &end);
-
+  T result;
+  if (std::is_same<T, float>::value)
+  {
+    result = static_cast<T>(std::strtof(text.c_str(), &end));
+  }
+  else if (std::is_same<T, double>::value)
+  {
+    result = static_cast<T>(std::strtod(text.c_str(), &end));
+  }
+  else
+  {
+    result = static_cast<T>(std::strtold(text.c_str(), &end));
+  }
   if (end == text.c_str() || errno == ERANGE || *end != '\0')
+  {
+    return false;
+  }
+  value = result;
+  return true;
+}
+
+template <typename T>
+void
+floating_point_parser(const std::string& text, T& value)
+{
+  if (text.empty() || !c_strto_float(text, value))
   {
     throw_or_mimic<exceptions::incorrect_argument_type>(text);
   }
-
-  value = result;
 }
-
 } // namespace detail
 
 template <typename R, typename T>
@@ -1168,21 +1258,21 @@ inline
 void
 parse_value(const std::string& text, float& value)
 {
-  detail::floating_point_parser(text, value, std::strtof);
+  detail::floating_point_parser(text, value);
 }
 
 inline
 void
 parse_value(const std::string& text, double& value)
 {
-  detail::floating_point_parser(text, value, std::strtod);
+  detail::floating_point_parser(text, value);
 }
 
 inline
 void
 parse_value(const std::string& text, long double& value)
 {
-  detail::floating_point_parser(text, value, std::strtold);
+  detail::floating_point_parser(text, value);
 }
 
 // The fallback parser. It uses the stringstream parser to parse all types
@@ -1312,12 +1402,14 @@ class abstract_value : public Value
   public:
   abstract_value()
   : m_result(std::make_shared<T>())
-  , m_store(m_result.get())
   {
   }
 
-  explicit abstract_value(T* t)
-  : m_store(t)
+  // value(T&) binds the caller's variable: m_result then points at it without owning it (an aliasing
+  // shared_ptr with no owner), and the caller keeps it alive until parsing is done, as upstream requires.
+  CXXOPTS_UNSAFE explicit abstract_value(T* t)
+  : m_result(std::shared_ptr<T>(), t)
+  , m_bound(true)
   {
   }
 
@@ -1327,14 +1419,14 @@ class abstract_value : public Value
 
   abstract_value(const abstract_value& rhs)
   {
-    if (rhs.m_result)
+    if (!rhs.m_bound)
     {
       m_result = std::make_shared<T>();
-      m_store = m_result.get();
     }
     else
     {
-      m_store = rhs.m_store;
+      m_result = rhs.m_result;
+      m_bound = true;
     }
 
     m_default = rhs.m_default;
@@ -1347,7 +1439,7 @@ class abstract_value : public Value
   void
   add(const std::string& text) const override
   {
-    add_value(text, *m_store);
+    add_value(text, store());
   }
 
   void
@@ -1355,7 +1447,7 @@ class abstract_value : public Value
   {
     parse_value_with_list_delimiter(
       text,
-      *m_store,
+      store(),
       m_parse_list_delimiter
     );
   }
@@ -1365,15 +1457,12 @@ class abstract_value : public Value
   {
     return type_is_container<T>::value;
   }
-
   void
   parse() const override
   {
-    parse_value_with_list_delimiter(
-      m_default_value,
-      *m_store,
-      m_parse_list_delimiter
-    );
+    // Not virtual, so a subclass's parse(text) is not called, as upstream. Passing the field through the
+    // parameter keeps the checker from seeing it overlap the result store() returns, which is not in *this.
+    abstract_value::parse(m_default_value);
   }
 
   bool
@@ -1399,7 +1488,7 @@ class abstract_value : public Value
   {
     m_default = true;
     m_default_value = value;
-    return shared_from_this();
+    return this->self();
   }
 
   std::shared_ptr<Value>
@@ -1408,21 +1497,21 @@ class abstract_value : public Value
     m_implicit = true;
     m_implicit_value = value;
     m_implicit_arg_policy = arg_policy;
-    return shared_from_this();
+    return this->self();
   }
 
   std::shared_ptr<Value>
   no_implicit_value() override
   {
     m_implicit = false;
-    return shared_from_this();
+    return this->self();
   }
 
   std::shared_ptr<Value>
   disable_list_delimiter() override
   {
     m_parse_list_delimiter = false;
-    return shared_from_this();
+    return this->self();
   }
 
   std::string
@@ -1446,16 +1535,22 @@ class abstract_value : public Value
   const T&
   get() const
   {
-    if (m_store == nullptr)
-    {
-      return *m_result;
-    }
-    return *m_store;
+    return store();
   }
 
   protected:
+  // Parsing writes the result from const methods (Value's interface): the result lives in its own heap
+  // object, or is the variable value(T&) bound, never in *this. Checked code may not change an object through
+  // a std::shared_ptr; this is the one place that does. The object is not shared between threads, and no
+  // checked code holds a reference into the result across a parse (results are read after parsing).
+  CXXOPTS_UNSAFE T&
+  store() const CXXOPTS_LIFETIMEBOUND
+  {
+    return *m_result;
+  }
+
   std::shared_ptr<T> m_result{};
-  T* m_store{};
+  bool m_bound = false;
 
   bool m_default = false;
   bool m_implicit = false;
@@ -1516,6 +1611,14 @@ class standard_value<bool> : public abstract_value<bool>
   }
 };
 
+// The value an option without one gets: a flag. Made const from the start, so it can be held as a
+// shared_ptr<const Value> (a const view of an object a mutable shared_ptr owns is refused).
+inline std::shared_ptr<const Value>
+flag_value()
+{
+  return std::make_shared<const standard_value<bool>>();
+}
+
 } // namespace values
 
 template <typename T>
@@ -1525,8 +1628,11 @@ value()
   return std::make_shared<values::standard_value<T>>();
 }
 
+// Binds the caller's variable: parsing writes into t, which must outlive the parse (upstream's contract). The
+// returned value holds a borrow of t that its type does not show, so a checked caller is not protected here;
+// the library's own code never calls this.
 template <typename T>
-std::shared_ptr<Value>
+CXXOPTS_UNSAFE std::shared_ptr<Value>
 value(T& t)
 {
   return std::make_shared<values::standard_value<T>>(&t);
@@ -1564,7 +1670,7 @@ class OptionDetails
 
   OptionDetails(const OptionDetails& rhs)
   : m_desc(rhs.m_desc)
-  , m_value(rhs.m_value->clone())
+  , m_value(rhs.make_const_storage())
   , m_count(rhs.m_count)
   {
   }
@@ -1587,6 +1693,16 @@ class OptionDetails
   CXXOPTS_NODISCARD
   std::shared_ptr<Value>
   make_storage() const
+  {
+    return m_value->clone();
+  }
+
+  // make_storage() as a pointer to const. Checked code may not take a const view of an object a mutable
+  // shared_ptr may also own; clone() makes a new object that nothing else owns (standard_value's does, and so
+  // must a user's Value), so none can (safe-cxx/asks/02).
+  CXXOPTS_NODISCARD
+  CXXOPTS_UNSAFE std::shared_ptr<const Value>
+  make_const_storage() const
   {
     return m_value->clone();
   }
@@ -1630,7 +1746,7 @@ class OptionDetails
   OptionNames m_long{};
   String m_desc{};
   std::shared_ptr<const Value> m_value{};
-  int m_count;
+  int m_count = 0;
 
   std::size_t m_hash{};
 };
@@ -1640,13 +1756,13 @@ struct HelpOptionDetails
   std::string s;
   OptionNames l;
   String desc;
-  bool has_default;
+  bool has_default CXXOPTS_AGGREGATE_DEFAULT(false);
   std::string default_value;
-  bool has_implicit;
+  bool has_implicit CXXOPTS_AGGREGATE_DEFAULT(false);
   std::string implicit_value;
   std::string arg_help;
-  bool is_container;
-  bool is_boolean;
+  bool is_container CXXOPTS_AGGREGATE_DEFAULT(false);
+  bool is_boolean CXXOPTS_AGGREGATE_DEFAULT(false);
 };
 
 struct HelpGroupDetails
@@ -1669,7 +1785,7 @@ class OptionValue
     ensure_value(details);
     ++m_count;
     m_value->add(text);
-    m_long_names = &details->long_names();
+    m_details = details;
   }
 
   void
@@ -1682,7 +1798,7 @@ class OptionValue
     ensure_value(details);
     ++m_count;
     m_value->parse(text);
-    m_long_names = &details->long_names();
+    m_details = details;
   }
 
   void
@@ -1690,14 +1806,14 @@ class OptionValue
   {
     ensure_value(details);
     m_default = true;
-    m_long_names = &details->long_names();
+    m_details = details;
     m_value->parse();
   }
 
   void
   parse_no_value(const std::shared_ptr<const OptionDetails>& details)
   {
-    m_long_names = &details->long_names();
+    m_details = details;
   }
 
 #if defined(CXXOPTS_NULL_DEREF_IGNORE)
@@ -1730,7 +1846,7 @@ CXXOPTS_DIAGNOSTIC_POP
   {
     if (m_value == nullptr) {
         throw_or_mimic<exceptions::option_has_no_value>(
-            m_long_names == nullptr ? "" : first_or_empty(*m_long_names));
+            m_details == nullptr ? "" : first_or_empty(m_details->long_names()));
     }
 
     return CXXOPTS_RTTI_CAST<const values::standard_value<T>&>(*m_value).get();
@@ -1754,15 +1870,13 @@ CXXOPTS_DIAGNOSTIC_POP
   {
     if (m_value == nullptr)
     {
-      m_value = details->make_storage();
+      m_value = details->make_const_storage();
     }
   }
 
 
-  const OptionNames * m_long_names = nullptr;
-  // Holding this pointer is safe, since OptionValue's only exist in key-value pairs,
-  // where the key has the string we point to.
-  std::shared_ptr<Value> m_value{};
+  std::shared_ptr<const OptionDetails> m_details{};
+  std::shared_ptr<const Value> m_value{};
   std::size_t m_count = 0;
   bool m_default = false;
 };
@@ -1810,7 +1924,9 @@ using NameHashMap = std::unordered_map<std::string, std::size_t>;
 class ParseResult
 {
   public:
-  class Iterator
+  // Walks the arguments, then the defaults. It keeps a position in each vector, not a vector iterator, so it
+  // reads through the vectors' checked operator[] (a view class: it may not outlive its ParseResult).
+  class CXXOPTS_VIEW Iterator
   {
     public:
     using iterator_category = std::forward_iterator_tag;
@@ -1822,39 +1938,34 @@ class ParseResult
     Iterator() = default;
     Iterator(const Iterator&) = default;
 
-// GCC complains about m_iter not being initialised in the member
-// initializer list
-CXXOPTS_DIAGNOSTIC_PUSH
-CXXOPTS_IGNORE_WARNING("-Weffc++")
     Iterator(const ParseResult *pr, bool end=false)
     : m_pr(pr)
     {
       if (end)
       {
         m_sequential = false;
-        m_iter = m_pr->m_defaults.end();
+        m_index = m_pr->m_defaults.size();
       }
       else
       {
         m_sequential = true;
-        m_iter = m_pr->m_sequential.begin();
+        m_index = 0;
 
-        if (m_iter == m_pr->m_sequential.end())
+        if (m_pr->m_sequential.empty())
         {
           m_sequential = false;
-          m_iter = m_pr->m_defaults.begin();
         }
       }
     }
-CXXOPTS_DIAGNOSTIC_POP
 
-    Iterator& operator++()
+    // Returns a copy, not Iterator&: a reference to a view class is refused (safe-cxx/asks/03).
+    Iterator operator++()
     {
-      ++m_iter;
-      if(m_sequential && m_iter == m_pr->m_sequential.end())
+      ++m_index;
+      if(m_sequential && m_index == m_pr->m_sequential.size())
       {
         m_sequential = false;
-        m_iter = m_pr->m_defaults.begin();
+        m_index = 0;
         return *this;
       }
       return *this;
@@ -1869,7 +1980,7 @@ CXXOPTS_DIAGNOSTIC_POP
 
     bool operator==(const Iterator& other) const
     {
-      return (m_sequential == other.m_sequential) && (m_iter == other.m_iter);
+      return (m_sequential == other.m_sequential) && (m_index == other.m_index);
     }
 
     bool operator!=(const Iterator& other) const
@@ -1879,17 +1990,19 @@ CXXOPTS_DIAGNOSTIC_POP
 
     const KeyValue& operator*()
     {
-      return *m_iter;
+      return m_sequential ? m_pr->m_sequential[m_index] : m_pr->m_defaults[m_index];
     }
 
-    const KeyValue* operator->()
+    // The address of the element operator* returns, which the checker refuses to take; it points into the
+    // ParseResult this iterator borrows.
+    CXXOPTS_UNSAFE const KeyValue* operator->() CXXOPTS_LIFETIMEBOUND
     {
-      return m_iter.operator->();
+      return &**this;
     }
 
     private:
-    const ParseResult* m_pr;
-    std::vector<KeyValue>::const_iterator m_iter;
+    const ParseResult* m_pr = nullptr;
+    std::size_t m_index = 0;
     bool m_sequential = true;
   };
 
@@ -1910,34 +2023,35 @@ CXXOPTS_DIAGNOSTIC_POP
   ParseResult& operator=(const ParseResult&) = default;
 
   Iterator
-  begin() const
+  begin() const CXXOPTS_LIFETIMEBOUND
   {
     return Iterator(this);
   }
 
   Iterator
-  end() const
+  end() const CXXOPTS_LIFETIMEBOUND
   {
     return Iterator(this, true);
   }
 
+  // The lookups below use count and at rather than find: Safe C++ does not let code hold a map iterator,
+  // whose bounds it cannot check.
   std::size_t
   count(const std::string& o) const
   {
-    auto iter = m_keys.find(o);
-    if (iter == m_keys.end())
+    if (m_keys.count(o) == 0)
     {
       return 0;
     }
 
-    auto viter = m_values.find(iter->second);
+    const auto hash = m_keys.at(o);
 
-    if (viter == m_values.end())
+    if (m_values.count(hash) == 0)
     {
       return 0;
     }
 
-    return viter->second.count();
+    return m_values.at(hash).count();
   }
 
   bool
@@ -1949,21 +2063,19 @@ CXXOPTS_DIAGNOSTIC_POP
   const OptionValue&
   operator[](const std::string& option) const
   {
-    auto iter = m_keys.find(option);
-
-    if (iter == m_keys.end())
+    if (m_keys.count(option) == 0)
     {
       throw_or_mimic<exceptions::requested_option_not_present>(option);
     }
 
-    auto viter = m_values.find(iter->second);
+    const auto hash = m_keys.at(option);
 
-    if (viter == m_values.end())
+    if (m_values.count(hash) == 0)
     {
       throw_or_mimic<exceptions::requested_option_not_present>(option);
     }
 
-    return viter->second;
+    return m_values.at(hash);
   }
 
 #ifdef CXXOPTS_HAS_OPTIONAL
@@ -1971,13 +2083,12 @@ CXXOPTS_DIAGNOSTIC_POP
   std::optional<T>
   as_optional(const std::string& option) const
   {
-    auto iter = m_keys.find(option);
-    if (iter != m_keys.end())
+    if (m_keys.count(option) != 0)
     {
-      auto viter = m_values.find(iter->second);
-      if (viter != m_values.end())
+      const auto hash = m_keys.at(option);
+      if (m_values.count(hash) != 0)
       {
-        return viter->second.as_optional<T>();
+        return m_values.at(hash).as_optional<T>();
       }
     }
     return std::nullopt;
@@ -2031,7 +2142,7 @@ struct Option
   (
     std::string opts,
     std::string desc,
-    std::shared_ptr<const Value>  value = ::cxxopts::value<bool>(),
+    std::shared_ptr<const Value>  value = values::flag_value(),
     std::string arg_help = ""
   )
   : opts_(std::move(opts))
@@ -2047,67 +2158,111 @@ struct Option
   std::string arg_help_;
 };
 
-using OptionMap = std::unordered_map<std::string, std::shared_ptr<OptionDetails>>;
+// OptionDetails never change once added, so the map holds them as const: checked code may share an object
+// through std::shared_ptr only as const.
+using OptionMap = std::unordered_map<std::string, std::shared_ptr<const OptionDetails>>;
 using PositionalList = std::vector<std::string>;
 using PositionalListIterator = PositionalList::const_iterator;
 
+// Parses against copies of the options and positional list: a view class may own nothing (safe-cxx/asks/04),
+// and the parse state below is owned. It parses a vector of the arguments; argc/argv are copied into one.
 class OptionParser
 {
   public:
-  OptionParser(const OptionMap& options, const PositionalList& positional, bool allow_unrecognised)
+  OptionParser(const OptionMap& options, const PositionalList& positional,
+               bool allow_unrecognised)
   : m_options(options)
   , m_positional(positional)
   , m_allow_unrecognised(allow_unrecognised)
   {
+    // The order upstream walked the caller's map in (defaults() lists in it); a copy of an unordered_map
+    // may iterate in another order.
+    for (const auto& opt : options)
+    {
+      m_option_order.push_back(opt.second);
+    }
   }
 
   ParseResult
   parse(int argc, const char* const* argv);
 
+  // args[0] is the program name, as argv[0].
+  ParseResult
+  parse(const std::vector<std::string>& args);
+
   bool
-  consume_positional(const std::string& a, PositionalListIterator& next);
+  consume_positional(const std::string& a, std::size_t& next);
 
   void
   checked_parse_arg
   (
-    int argc,
-    const char* const* argv,
-    int& current,
-    const std::shared_ptr<OptionDetails>& value,
+    const std::vector<std::string>& args,
+    std::size_t& current,
+    const std::shared_ptr<const OptionDetails>& value,
     const std::string& name
   );
 
   void
-  add_to_option(const std::shared_ptr<OptionDetails>& value, const std::string& arg);
+  add_to_option(const std::shared_ptr<const OptionDetails>& value, const std::string& arg);
 
   void
   parse_option
   (
-    const std::shared_ptr<OptionDetails>& value,
+    const std::shared_ptr<const OptionDetails>& value,
     const std::string& name,
-    const std::string& arg = ""
+    const std::string& arg
   );
 
   void
-  parse_default(const std::shared_ptr<OptionDetails>& details);
+  parse_option
+  (
+    const std::shared_ptr<const OptionDetails>& value,
+    const std::string& name
+  )
+  {
+    parse_option(value, name, std::string());
+  }
 
   void
-  parse_no_value(const std::shared_ptr<OptionDetails>& details);
+  parse_default(const std::shared_ptr<const OptionDetails>& details);
+
+  void
+  parse_no_value(const std::shared_ptr<const OptionDetails>& details);
 
   private:
 
   void finalise_aliases();
 
-  const OptionMap& m_options;
-  const PositionalList& m_positional;
+  OptionMap m_options;
+  PositionalList m_positional;
+  std::vector<std::shared_ptr<const OptionDetails>> m_option_order{};
 
   std::vector<KeyValue> m_sequential{};
   std::vector<KeyValue> m_defaults{};
-  bool m_allow_unrecognised;
+  bool m_allow_unrecognised = false;
 
   ParsedHashMap m_parsed{};
   NameHashMap m_keys{};
 };
+
+// argv as owned strings, for the parser. argv is a raw array of C strings, which checked code cannot index;
+// the caller passes argc entries, as upstream assumes. argv[0] is left empty: upstream never reads it.
+CXXOPTS_UNSAFE inline std::vector<std::string>
+copy_args(int argc, const char* const* argv)
+{
+  std::vector<std::string> args;
+  if (argc <= 0)
+  {
+    return args;
+  }
+  args.reserve(static_cast<std::size_t>(argc));
+  args.emplace_back();
+  for (int i = 1; i < argc; ++i)
+  {
+    args.emplace_back(argv[i]);
+  }
+  return args;
+}
 
 class Options
 {
@@ -2171,8 +2326,12 @@ class Options
   ParseResult
   parse(int argc, const char* const* argv);
 
+  // args[0] is the program name, as argv[0].
+  ParseResult
+  parse(const std::vector<std::string>& args);
+
   OptionAdder
-  add_options(std::string group = "");
+  add_options(std::string group = "") CXXOPTS_LIFETIMEBOUND;
 
   void
   add_options
@@ -2232,7 +2391,7 @@ class Options
   }
 
   std::string
-  help(const std::vector<std::string>& groups = {}, bool print_usage=true) const;
+  help(std::vector<std::string> groups = {}, bool print_usage=true) const;
 
   std::vector<std::string>
   groups() const;
@@ -2247,11 +2406,24 @@ class Options
 
   private:
 
+  // One option from an "s,long" specifier, as OptionAdder::operator() adds it.
+  void
+  add_option_spec
+  (
+    const std::string& group,
+    const std::string& opts,
+    const std::string& desc,
+    const std::shared_ptr<const Value>& value,
+    std::string arg_help
+  );
+
+  friend class OptionAdder;
+
   void
   add_one_option
   (
     const std::string& option,
-    const std::shared_ptr<OptionDetails>& details
+    const std::shared_ptr<const OptionDetails>& details
   );
 
   String
@@ -2271,12 +2443,22 @@ class Options
   String m_help_string{};
   std::string m_custom_help{};
   std::string m_positional_help{};
-  bool m_show_positional;
-  bool m_allow_unrecognised;
-  std::size_t m_width;
-  bool m_tab_expansion;
+  bool m_show_positional = false;
+  bool m_allow_unrecognised = false;
+  std::size_t m_width = 76;
+  bool m_tab_expansion = false;
 
   std::shared_ptr<OptionMap> m_options;
+
+  // Copies of an Options share its option map (upstream's behaviour, kept), so adding an option changes an
+  // object other shared_ptrs own, which checked code may not do. add_one_option adds through it and parse()
+  // copies the map from it; neither keeps a reference into the map past the call.
+  CXXOPTS_UNSAFE OptionMap&
+  options_map() CXXOPTS_LIFETIMEBOUND
+  {
+    return *m_options;
+  }
+
   std::vector<std::string> m_positional{};
   std::unordered_set<std::string> m_positional_set{};
 
@@ -2285,36 +2467,58 @@ class Options
   std::map<std::string, HelpGroupDetails> m_help{};
 };
 
-class OptionAdder
+// Adds options to the Options it was made from, so it may not outlive them. It is a trusted class
+// (CXXOPTS_UNSAFE_CLASS): it holds a reference and owns its group name, which a view class may not do. Only
+// the constructor and options() touch the reference; operator() is checked. Each call returns a copy of the
+// adder rather than a reference to it (a reference to such a class is refused, safe-cxx/asks/03); chained
+// calls behave the same.
+class CXXOPTS_UNSAFE_CLASS OptionAdder
 {
   public:
 
-  OptionAdder(Options& options, std::string group)
+  CXXOPTS_UNSAFE
+  OptionAdder(Options& options CXXOPTS_LIFETIMEBOUND, std::string group)
   : m_options(options), m_group(std::move(group))
   {
   }
 
-  OptionAdder&
+  OptionAdder
   operator()
   (
     const std::string& opts,
     const std::string& desc,
-    const std::shared_ptr<const Value>& value
-      = ::cxxopts::value<bool>(),
+    std::shared_ptr<const Value> value
+      = values::flag_value(),
     std::string arg_help = ""
   );
 
   private:
+  CXXOPTS_UNSAFE Options&
+  options() CXXOPTS_LIFETIMEBOUND
+  {
+    return m_options;
+  }
+
   Options& m_options;
   std::string m_group;
 };
 
-namespace {
+#ifdef CXXOPTS_DECLARATIONS_ONLY
+String
+wrap_text
+(
+  const String& text,
+  std::size_t allowed,
+  std::size_t start = 0 // spaces_to_append_at_newline
+);
+#else
+
+CXXOPTS_HELPERS_BEGIN
 constexpr std::size_t OPTION_LONGEST = 30;
 constexpr std::size_t OPTION_DESC_GAP = 2;
 
-
-
+// Positions in text are indices, not iterators: the lambdas below keep them by reference, which checked
+// code allows for numbers but not for iterators.
 String
 wrap_text
 (
@@ -2326,8 +2530,7 @@ wrap_text
   if(allowed == 0) return String{};
 
   String result;
-  auto current = std::begin(text);
-  using Iterator = decltype(current);
+  std::size_t current = 0;
 
   auto startLine = current;
   auto lastSpace = current;
@@ -2336,10 +2539,10 @@ wrap_text
   auto size = std::size_t{};
 
   bool firstLine = true;
-  const auto textEnd = std::end(text);
+  const std::size_t textEnd = stringLength(text);
 
   // Loop invariants at the beginning of each iteration:
-  // 1 - [std::begin(text), startLine) is already added to result
+  // 1 - [0, startLine) is already added to result
   // 2 - currentLine [startLine, current) is not added to result yet
   // 3 - size is the number of characters in [startLine, current)
   //
@@ -2347,12 +2550,12 @@ wrap_text
   // If there is a need to start a new line, we do that first.
 
   // Treat explicit newlines as whitespace for trimming and break detection.
-  auto is_space = [](Iterator itr) -> bool {
-    return *itr == ' ' || *itr == '\t' || *itr == '\n';
+  auto is_space = [&text](std::size_t itr) -> bool {
+    return text[itr] == ' ' || text[itr] == '\t' || text[itr] == '\n';
   };
 
   // Ensure when calling begin <= end
-  auto add_line = [&firstLine, &result, start](Iterator begin, Iterator end) {
+  auto add_line = [&firstLine, &result, &text, start](std::size_t begin, std::size_t end) {
     // begin == end means empty line
     // Handle newlines, clamping, everything here
     if(!firstLine) {
@@ -2363,7 +2566,7 @@ wrap_text
     if(begin != end) {
       // Clamp if not the first line
       if(!firstLine) stringAppend(result, start, ' ');
-      stringAppend(result, begin, end);
+      result.append(text, begin, end - begin);
     }
 
     firstLine = false;
@@ -2372,23 +2575,23 @@ wrap_text
   // Make the line [itr, current]
   // It is assumed, as a special case for the below algorithm
   // that [itr, current] doesn't contains any space.
-  // either its called with itr = std::next(current)
+  // either its called with itr = current + 1
   // or with an itr <= current in case of word splitting
-  auto reset_line_start = [&size, &startLine, &lastSpace, &contentEnd, &lastSpaceContentEnd, &current](Iterator itr, Iterator lineContentEnd) {
+  auto reset_line_start = [&size, &startLine, &lastSpace, &contentEnd, &lastSpaceContentEnd, &current](std::size_t itr, std::size_t lineContentEnd) {
     startLine = itr;
     lastSpace = startLine;
     contentEnd = lineContentEnd;
     lastSpaceContentEnd = startLine;
 
-    size = std::distance(startLine, std::next(current));
+    size = current + 1 - startLine;
   };
 
 
   for (; current != textEnd; ++current)
   {
-    const auto currentNext = std::next(current);
+    const auto currentNext = current + 1;
 
-    if(*current == '\n') {
+    if(text[current] == '\n') {
       add_line(startLine, contentEnd);
       reset_line_start(currentNext, currentNext);
 
@@ -2428,12 +2631,12 @@ wrap_text
         if(lastSpace != startLine && lastSpace != current)
         {
           endLine = lastSpaceContentEnd;
-          nextLineStart = std::next(lastSpace);
+          nextLineStart = lastSpace + 1;
         }
 
         // If the chosen break lands right before an explicit newline, let the
         // newline branch handle it instead of forcing an extra wrapped line.
-        if(*endLine == '\n') {
+        if(text[endLine] == '\n') {
           endHere = false;
         } else {
           endHere = true;
@@ -2515,7 +2718,7 @@ format_description
     }
     else
     {
-      desc += toLocalString(" (default: \"\")");
+      desc += toLocalString(std::string(" (default: \"\")"));
     }
   }
 
@@ -2524,14 +2727,15 @@ format_description
   {
     String desc2;
     auto size = std::size_t{ 0 };
-    for (auto c = std::begin(desc); c != std::end(desc); ++c)
+    for (std::size_t i = 0; i != stringLength(desc); ++i)
     {
-      if (*c == '\n')
+      const auto c = desc[i];
+      if (c == '\n')
       {
-        desc2 += *c;
+        desc2 += c;
         size = 0;
       }
-      else if (*c == '\t')
+      else if (c == '\t')
       {
         auto skip = 8 - size % 8;
         stringAppend(desc2, skip, ' ');
@@ -2539,7 +2743,7 @@ format_description
       }
       else
       {
-        desc2 += *c;
+        desc2 += c;
         ++size;
       }
     }
@@ -2550,9 +2754,9 @@ format_description
 }
 
 
-} // namespace
+CXXOPTS_HELPERS_END
 
-inline
+CXXOPTS_INLINE
 void
 Options::add_options
 (
@@ -2560,24 +2764,41 @@ Options::add_options
   std::initializer_list<Option> options
 )
 {
- OptionAdder option_adder(*this, group);
+ // Upstream went through an OptionAdder; add_option_spec is what its call does.
  for (const auto &option: options)
  {
-   option_adder(option.opts_, option.desc_, option.value_, option.arg_help_);
+   add_option_spec(group, option.opts_, option.desc_, option.value_, option.arg_help_);
  }
 }
 
-inline
+CXXOPTS_INLINE
 OptionAdder
 Options::add_options(std::string group)
 {
   return OptionAdder(*this, std::move(group));
 }
 
-inline
-OptionAdder&
+CXXOPTS_INLINE
+OptionAdder
 OptionAdder::operator()
 (
+  const std::string& opts,
+  const std::string& desc,
+  std::shared_ptr<const Value> value,
+  std::string arg_help
+)
+{
+  // A copy: options() borrows the whole adder, m_group included.
+  const std::string group = m_group;
+  options().add_option_spec(group, opts, desc, value, std::move(arg_help));
+  return *this;
+}
+
+CXXOPTS_INLINE
+void
+Options::add_option_spec
+(
+  const std::string& group,
   const std::string& opts,
   const std::string& desc,
   const std::shared_ptr<const Value>& value,
@@ -2585,18 +2806,26 @@ OptionAdder::operator()
 )
 {
   OptionNames option_names = values::parser_tool::split_option_names(opts);
-    // Note: All names will be non-empty; but we must separate the short
-    // (length-1) and longer names
+  // Note: All names will be non-empty; but we must separate the short
+  // (length-1) and longer names. The long names keep their order, as
+  // upstream's std::stable_partition kept them.
+  OptionNames long_names;
+  OptionNames short_names;
+  for (const auto& name : option_names)
+  {
+    if (name.length() > 1)
+    {
+      long_names.push_back(name);
+    }
+    else
+    {
+      short_names.push_back(name);
+    }
+  }
   std::string short_name {""};
-  auto first_short_name_iter =
-    std::stable_partition(option_names.begin(), option_names.end(),
-      [&](const std::string& name) { return name.length() > 1; }
-    );
-  auto num_length_1_names = (option_names.end() - first_short_name_iter);
-  switch(num_length_1_names) {
+  switch(short_names.size()) {
   case 1:
-    short_name = *first_short_name_iter;
-    option_names.erase(first_short_name_iter);
+    short_name = short_names[0];
     CXXOPTS_FALLTHROUGH;
   case 0:
     break;
@@ -2604,22 +2833,19 @@ OptionAdder::operator()
     throw_or_mimic<exceptions::invalid_option_format>(opts);
   };
 
-  m_options.add_option
+  add_option
   (
-    m_group,
+    group,
     short_name,
-    option_names,
+    long_names,
     desc,
     value,
     std::move(arg_help)
   );
-
-  return *this;
 }
-
-inline
+CXXOPTS_INLINE
 void
-OptionParser::parse_default(const std::shared_ptr<OptionDetails>& details)
+OptionParser::parse_default(const std::shared_ptr<const OptionDetails>& details)
 {
   // TODO: remove the duplicate code here
   auto& store = m_parsed[details->hash()];
@@ -2627,19 +2853,19 @@ OptionParser::parse_default(const std::shared_ptr<OptionDetails>& details)
   m_defaults.emplace_back(details->essential_name(), details->value().get_default_value());
 }
 
-inline
+CXXOPTS_INLINE
 void
-OptionParser::parse_no_value(const std::shared_ptr<OptionDetails>& details)
+OptionParser::parse_no_value(const std::shared_ptr<const OptionDetails>& details)
 {
   auto& store = m_parsed[details->hash()];
   store.parse_no_value(details);
 }
 
-inline
+CXXOPTS_INLINE
 void
 OptionParser::parse_option
 (
-  const std::shared_ptr<OptionDetails>& value,
+  const std::shared_ptr<const OptionDetails>& value,
   const std::string& /*name*/,
   const std::string& arg
 )
@@ -2651,18 +2877,17 @@ OptionParser::parse_option
   m_sequential.emplace_back(value->essential_name(), arg);
 }
 
-inline
+CXXOPTS_INLINE
 void
 OptionParser::checked_parse_arg
 (
-  int argc,
-  const char* const* argv,
-  int& current,
-  const std::shared_ptr<OptionDetails>& value,
+  const std::vector<std::string>& args,
+  std::size_t& current,
+  const std::shared_ptr<const OptionDetails>& value,
   const std::string& name
 )
 {
-  if (current + 1 >= argc)
+  if (current + 1 >= args.size())
   {
     if (value->value().has_implicit())
     {
@@ -2681,15 +2906,15 @@ OptionParser::checked_parse_arg
     }
     else
     {
-      parse_option(value, name, argv[current + 1]);
+      parse_option(value, name, args[current + 1]);
       ++current;
     }
   }
 }
 
-inline
+CXXOPTS_INLINE
 void
-OptionParser::add_to_option(const std::shared_ptr<OptionDetails>& value, const std::string& arg)
+OptionParser::add_to_option(const std::shared_ptr<const OptionDetails>& value, const std::string& arg)
 {
   auto hash = value->hash();
   auto& result = m_parsed[hash];
@@ -2698,44 +2923,45 @@ OptionParser::add_to_option(const std::shared_ptr<OptionDetails>& value, const s
   m_sequential.emplace_back(value->essential_name(), arg);
 }
 
-inline
+CXXOPTS_INLINE
 bool
-OptionParser::consume_positional(const std::string& a, PositionalListIterator& next)
+OptionParser::consume_positional(const std::string& a, std::size_t& next)
 {
-  while (next != m_positional.end())
+  while (next != m_positional.size())
   {
-    auto iter = m_options.find(*next);
-    if (iter != m_options.end())
+    const std::string& name = m_positional[next];
+    if (m_options.count(name) != 0)
     {
-      if (!iter->second->value().is_container())
+      const auto details = m_options.at(name);
+      if (!details->value().is_container())
       {
-        auto& result = m_parsed[iter->second->hash()];
-        if (result.count() == 0)
+        const bool unset = m_parsed[details->hash()].count() == 0;
+        if (unset)
         {
-          add_to_option(iter->second, a);
+          add_to_option(details, a);
           ++next;
           return true;
         }
         ++next;
         continue;
       }
-      add_to_option(iter->second, a);
+      add_to_option(details, a);
       return true;
     }
-    throw_or_mimic<exceptions::no_such_option>(*next);
+    throw_or_mimic<exceptions::no_such_option>(name);
   }
 
   return false;
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::parse_positional(std::string option, PositionalMode mode)
 {
   parse_positional(std::vector<std::string>{std::move(option)}, mode);
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::parse_positional(std::vector<std::string> options, PositionalMode mode)
 {
@@ -2745,40 +2971,57 @@ Options::parse_positional(std::vector<std::string> options, PositionalMode mode)
       m_positional_set = std::unordered_set<std::string>(m_positional.begin(), m_positional.end());
       break;
     case PositionalMode::Append:
-      m_positional.insert(m_positional.end(), options.begin(), options.end());
-      m_positional_set.insert(options.begin(), options.end());
+      for (const auto& option : options)
+      {
+        m_positional.push_back(option);
+        m_positional_set.insert(option);
+      }
       break;
   }
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::parse_positional(std::initializer_list<std::string> options, PositionalMode mode)
 {
   parse_positional(std::vector<std::string>(options), mode);
 }
 
-inline
+CXXOPTS_INLINE
 ParseResult
 Options::parse(int argc, const char* const* argv)
 {
-  OptionParser parser(*m_options, m_positional, m_allow_unrecognised);
-
-  return parser.parse(argc, argv);
+  return parse(copy_args(argc, argv));
 }
 
-inline ParseResult
+CXXOPTS_INLINE
+ParseResult
+Options::parse(const std::vector<std::string>& args)
+{
+  OptionParser parser(options_map(), m_positional, m_allow_unrecognised);
+
+  return parser.parse(args);
+}
+
+CXXOPTS_INLINE ParseResult
 OptionParser::parse(int argc, const char* const* argv)
 {
-  int current = 1;
+  return parse(copy_args(argc, argv));
+}
+
+CXXOPTS_INLINE ParseResult
+OptionParser::parse(const std::vector<std::string>& args)
+{
+  std::size_t current = 1;
   bool consume_remaining = false;
-  auto next_positional = m_positional.begin();
+  std::size_t next_positional = 0;
 
   std::vector<std::string> unmatched;
 
-  while (current < argc)
+  while (current < args.size())
   {
-    if (strcmp(argv[current], "--") == 0)
+    const std::string& arg = args[current];
+    if (arg == "--")
     {
       consume_remaining = true;
       ++current;
@@ -2786,27 +3029,27 @@ OptionParser::parse(int argc, const char* const* argv)
     }
     bool matched = false;
     values::parser_tool::ArguDesc argu_desc =
-        values::parser_tool::ParseArgument(argv[current], matched);
+        values::parser_tool::ParseArgument(arg, matched);
 
     if (!matched)
     {
       //not a flag
 
       // but if it starts with a `-`, then it's an error
-      if (argv[current][0] == '-' && argv[current][1] != '\0') {
+      if (arg.size() > 1 && arg[0] == '-') {
         if (!m_allow_unrecognised) {
-          throw_or_mimic<exceptions::invalid_option_syntax>(argv[current]);
+          throw_or_mimic<exceptions::invalid_option_syntax>(arg);
         }
       }
 
       //if true is returned here then it was consumed, otherwise it is
       //ignored
-      if (consume_positional(argv[current], next_positional))
+      if (consume_positional(arg, next_positional))
       {
       }
       else
       {
-        unmatched.emplace_back(argv[current]);
+        unmatched.emplace_back(arg);
       }
       //if we return from here then it was parsed successfully, so continue
     }
@@ -2820,9 +3063,8 @@ OptionParser::parse(int argc, const char* const* argv)
         for (std::size_t i = 0; i != s.size(); ++i)
         {
           std::string name(1, s[i]);
-          auto iter = m_options.find(name);
 
-          if (iter == m_options.end())
+          if (m_options.count(name) == 0)
           {
             if (m_allow_unrecognised)
             {
@@ -2833,7 +3075,7 @@ OptionParser::parse(int argc, const char* const* argv)
             throw_or_mimic<exceptions::no_such_option>(name);
           }
 
-          auto value = iter->second;
+          auto value = m_options.at(name);
 
           if (i + 1 == s.size())
           {
@@ -2845,7 +3087,7 @@ OptionParser::parse(int argc, const char* const* argv)
               parse_option(value, name, argu_desc.value);
             }
             else{
-              checked_parse_arg(argc, argv, current, value, name);
+              checked_parse_arg(args, current, value, name);
             }
           }
           else if (value->value().has_implicit())
@@ -2869,14 +3111,12 @@ OptionParser::parse(int argc, const char* const* argv)
       {
         const std::string& name = argu_desc.arg_name;
 
-        auto iter = m_options.find(name);
-
-        if (iter == m_options.end())
+        if (m_options.count(name) == 0)
         {
           if (m_allow_unrecognised)
           {
             // keep unrecognised options in argument list, skip to next argument
-            unmatched.emplace_back(argv[current]);
+            unmatched.emplace_back(arg);
             ++current;
             continue;
           }
@@ -2884,7 +3124,7 @@ OptionParser::parse(int argc, const char* const* argv)
           throw_or_mimic<exceptions::no_such_option>(name);
         }
 
-        auto opt = iter->second;
+        auto opt = m_options.at(name);
 
         //equals provided for long option?
         if (argu_desc.set_value)
@@ -2899,7 +3139,7 @@ OptionParser::parse(int argc, const char* const* argv)
         else
         {
           //parse the next argument
-          checked_parse_arg(argc, argv, current, opt, name);
+          checked_parse_arg(args, current, opt, name);
         }
       }
 
@@ -2908,15 +3148,18 @@ OptionParser::parse(int argc, const char* const* argv)
     ++current;
   }
 
-  for (auto& opt : m_options)
+  // A copy of the options in the caller's order: the calls below change *this, which owns the original.
+  const auto all_details = m_option_order;
+
+  for (const auto& detail : all_details)
   {
-    auto& detail = opt.second;
     const auto& value = detail->value();
 
-    auto& store = m_parsed[detail->hash()];
+    const auto& store = m_parsed[detail->hash()];
+    const bool unset = !store.count() && !store.has_default();
 
     if (value.has_default()) {
-      if (!store.count() && !store.has_default()) {
+      if (unset) {
         parse_default(detail);
       }
     }
@@ -2927,17 +3170,17 @@ OptionParser::parse(int argc, const char* const* argv)
 
   if (consume_remaining)
   {
-    while (current < argc)
+    while (current < args.size())
     {
-      if (!consume_positional(argv[current], next_positional)) {
+      if (!consume_positional(args[current], next_positional)) {
         break;
       }
       ++current;
     }
 
     //adjust argv for any that couldn't be swallowed
-    while (current != argc) {
-      unmatched.emplace_back(argv[current]);
+    while (current != args.size()) {
+      unmatched.emplace_back(args[current]);
       ++current;
     }
   }
@@ -2948,13 +3191,13 @@ OptionParser::parse(int argc, const char* const* argv)
   return parsed;
 }
 
-inline
+CXXOPTS_INLINE
 void
 OptionParser::finalise_aliases()
 {
-  for (auto& option: m_options)
+  for (const auto& option: m_options)
   {
-    auto& detail = *option.second;
+    const auto& detail = *option.second;
     auto hash = detail.hash();
     m_keys[detail.short_name()] = hash;
     for(const auto& long_name : detail.long_names()) {
@@ -2965,7 +3208,7 @@ OptionParser::finalise_aliases()
   }
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::add_option
 (
@@ -2976,7 +3219,7 @@ Options::add_option
     add_options(group, {option});
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::add_option
 (
@@ -2989,7 +3232,7 @@ Options::add_option
 )
 {
   auto stringDesc = toLocalString(std::move(desc));
-  auto option = std::make_shared<OptionDetails>(s, l, stringDesc, value);
+  auto option = std::make_shared<const OptionDetails>(s, l, stringDesc, value);
 
   if (!s.empty())
   {
@@ -3002,7 +3245,7 @@ Options::add_option
 
   //add the help details
 
-  if (m_help.find(group) == m_help.end())
+  if (m_help.count(group) == 0)
   {
     m_group.push_back(group);
   }
@@ -3017,23 +3260,23 @@ Options::add_option
       value->is_boolean()});
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::add_one_option
 (
   const std::string& option,
-  const std::shared_ptr<OptionDetails>& details
+  const std::shared_ptr<const OptionDetails>& details
 )
 {
-  auto in = m_options->emplace(option, details);
-
-  if (!in.second)
+  // emplace inserts nothing when the name is taken; checking first keeps its iterator out of checked code.
+  if (options_map().count(option) != 0)
   {
     throw_or_mimic<exceptions::option_already_exists>(option);
   }
+  options_map().emplace(option, details);
 }
 
-inline
+CXXOPTS_INLINE
 String
 Options::help_one_group(const std::string& g) const
 {
@@ -3041,11 +3284,11 @@ Options::help_one_group(const std::string& g) const
 
   String result;
 
-  auto group = m_help.find(g);
-  if (group == m_help.end())
+  if (m_help.count(g) == 0)
   {
     return result;
   }
+  const auto& group = m_help.at(g);
 
   OptionHelp format;
 
@@ -3056,10 +3299,10 @@ Options::help_one_group(const std::string& g) const
     result += toLocalString(" " + g + " options:\n");
   }
 
-  for (const auto& o : group->second.options)
+  for (const auto& o : group.options)
   {
     if (o.l.size() &&
-        m_positional_set.find(o.l.front()) != m_positional_set.end() &&
+        m_positional_set.count(o.l.front()) != 0 &&
         !m_show_positional)
     {
       continue;
@@ -3078,11 +3321,11 @@ Options::help_one_group(const std::string& g) const
     allowed = m_width - longest - OPTION_DESC_GAP;
   }
 
-  auto fiter = format.begin();
-  for (const auto& o : group->second.options)
+  std::size_t fiter = 0;
+  for (const auto& o : group.options)
   {
     if (o.l.size() &&
-        m_positional_set.find(o.l.front()) != m_positional_set.end() &&
+        m_positional_set.count(o.l.front()) != 0 &&
         !m_show_positional)
     {
       continue;
@@ -3090,9 +3333,9 @@ Options::help_one_group(const std::string& g) const
 
     auto d = format_description(o, longest + OPTION_DESC_GAP, allowed, m_tab_expansion);
 
-    result += fiter->first;
+    result += format[fiter].first;
 
-    if (stringLength(fiter->first) > longest)
+    if (stringLength(format[fiter].first) > longest)
     {
       result += '\n';
       result += toLocalString(std::string(longest + OPTION_DESC_GAP, ' '));
@@ -3100,7 +3343,7 @@ Options::help_one_group(const std::string& g) const
     else
     {
       result += toLocalString(std::string(longest + OPTION_DESC_GAP -
-        stringLength(fiter->first),
+        stringLength(format[fiter].first),
         ' '));
     }
     result += d;
@@ -3112,7 +3355,7 @@ Options::help_one_group(const std::string& g) const
   return result;
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::generate_group_help
 (
@@ -3122,7 +3365,7 @@ Options::generate_group_help
 {
   for (std::size_t i = 0; i != print_groups.size(); ++i)
   {
-    const String& group_help_text = help_one_group(print_groups[i]);
+    const String group_help_text = help_one_group(print_groups[i]);
     if (empty(group_help_text))
     {
       continue;
@@ -3135,16 +3378,16 @@ Options::generate_group_help
   }
 }
 
-inline
+CXXOPTS_INLINE
 void
 Options::generate_all_groups_help(String& result) const
 {
   generate_group_help(result, m_group);
 }
 
-inline
+CXXOPTS_INLINE
 std::string
-Options::help(const std::vector<std::string>& help_groups, bool print_usage) const
+Options::help(std::vector<std::string> help_groups, bool print_usage) const
 {
   String result = m_help_string;
   if(print_usage)
@@ -3177,19 +3420,21 @@ Options::help(const std::vector<std::string>& help_groups, bool print_usage) con
   return toUTF8String(result);
 }
 
-inline
+CXXOPTS_INLINE
 std::vector<std::string>
 Options::groups() const
 {
   return m_group;
 }
 
-inline
+CXXOPTS_INLINE
 const HelpGroupDetails&
 Options::group_help(const std::string& group) const
 {
   return m_help.at(group);
 }
+
+#endif // CXXOPTS_DECLARATIONS_ONLY
 
 } // namespace cxxopts
 

@@ -1,3 +1,5 @@
+> **This is the [Safe C++](https://github.com/safe-c-project/safe-c) port of cxxopts.** 81% of its code compiles under `-fsafe-cxx`, the memory-safety checker, and upstream's own tests give identical results. See [PORT.md](PORT.md) for results and what changed, and the [diff against upstream](../../pull/1). Upstream: [jarro2783/cxxopts](https://github.com/jarro2783/cxxopts).
+
 <div align="center">
 
 [![Build Status](https://img.shields.io/github/actions/workflow/status/jarro2783/cxxopts/cmake.yml?label=build)](https://github.com/jarro2783/cxxopts/actions/workflows/cmake.yml)

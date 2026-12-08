@@ -75,3 +75,4 @@ docs/
 *.tar
 *.xz
 
+build-gate/
