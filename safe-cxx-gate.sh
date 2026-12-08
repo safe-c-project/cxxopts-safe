@@ -76,13 +76,12 @@ run_all() {
 }
 
 if [ "${1:-}" = plant ]; then
-  # Off-by-ones, each planted alone. The first reads one argument past the end of the argument vector; the
-  # second reads the string_view one past its end, which a plain build reads as the NUL after the text and
-  # passes every test. Each must be refused when compiled, or stop at run time with SIGTRAP (exit 133: a
-  # bounds check, not a crash), in the checked build.
+  # Off-by-ones, each planted alone: one argument past the end of the argument vector, and one name past the
+  # end of the positional list. Each must be refused when compiled, or stop at run time with SIGTRAP (exit
+  # 133: a bounds check, not a crash), in the checked build.
   PLANTS=(
     '  while (current < args.size())|  while (current <= args.size())'
-    "  return i < s.size() ? s[i] : '\\0';|  return i <= s.size() ? s[i] : '\\0';"
+    '  while (next != m_positional.size())|  while (next <= m_positional.size())'
   )
   k=0
   for p in "${PLANTS[@]}"; do

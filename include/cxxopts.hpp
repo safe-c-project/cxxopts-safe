@@ -38,7 +38,6 @@ THE SOFTWARE.
 #include <memory>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -699,7 +698,7 @@ struct ArguDesc {
 #ifdef CXXOPTS_NO_REGEX
 // These read the text as the C string upstream read (up to its first NUL); c_str_at gives the terminator past
 // the end.
-inline char c_str_at(std::string_view s, std::size_t i)
+inline char c_str_at(const std::string& s, std::size_t i)
 {
   return i < s.size() ? s[i] : '\0';
 }
@@ -711,7 +710,7 @@ inline IntegerDesc SplitInteger(const std::string &text)
     throw_or_mimic<exceptions::incorrect_argument_type>(text);
   }
   IntegerDesc desc;
-  const std::string_view s = text.c_str();
+  const std::string s = text.c_str();
   std::size_t p = 0;
   if (c_str_at(s, p) == '-')
   {
@@ -736,10 +735,10 @@ inline IntegerDesc SplitInteger(const std::string &text)
 
 inline bool IsTrueText(const std::string &text)
 {
-  const std::string_view s = text.c_str();
+  const std::string s = text.c_str();
   if (c_str_at(s, 0) == 't' || c_str_at(s, 0) == 'T')
   {
-    const std::string_view rest = s.substr(1);
+    const std::string rest = s.substr(1);
     if (rest.empty() || rest == "rue")
     {
       return true;
@@ -754,10 +753,10 @@ inline bool IsTrueText(const std::string &text)
 
 inline bool IsFalseText(const std::string &text)
 {
-  const std::string_view s = text.c_str();
+  const std::string s = text.c_str();
   if (c_str_at(s, 0) == 'f' || c_str_at(s, 0) == 'F')
   {
-    const std::string_view rest = s.substr(1);
+    const std::string rest = s.substr(1);
     if (rest.empty() || rest == "alse")
     {
       return true;
@@ -835,7 +834,7 @@ inline OptionNames split_option_names(const std::string &text)
 inline ArguDesc ParseArgument(const std::string &arg, bool &matched)
 {
   ArguDesc argu_desc;
-  const std::string_view s = arg.c_str();
+  const std::string s = arg.c_str();
   std::size_t p = 0;
   matched = false;
   if (s.substr(0, 2) == "--")
