@@ -64,11 +64,12 @@ EXAMPLE_ARGS=(
 run_all() {
   local p=$1
   {
-    "$p-test" -r compact -s 2>&1 | sed -e "s|$ROOT/||g"
+    "$p-test" -r compact -s 2>&1 | LC_ALL=C sed -e "s|$ROOT/||g"
     echo "tests exit ${PIPESTATUS[0]}"
     for a in "${EXAMPLE_ARGS[@]}"; do
       # shellcheck disable=SC2086
-      echo "== example $a"; "$p-example" $a 2>&1; echo "exit $?"
+      # The program prints argv[0] in its usage line, wrapped to the help width: give every build the same one.
+      echo "== example $a"; (exec -a example "$p-example" $a 2>&1); echo "exit $?"
     done
   } > "$p.out"
 }
@@ -76,8 +77,8 @@ run_all() {
 if [ "${1:-}" = plant ]; then
   # An off-by-one in the argv loop: reads one past the last argument.
   rm -rf "$W/plant"; mkdir -p "$W/plant/include"
-  from='  while (current < argc)'
-  to='  while (current <= argc)'
+  from='  while (current < args.size())'
+  to='  while (current <= args.size())'
   n=$(grep -cxF "$from" "$ROOT/include/cxxopts.hpp")
   [ "$n" -ge 1 ] || fail "plant: pattern not found"
   awk -v f="$from" -v t="$to" '!done && $0 == f { print t; done = 1; next } { print }' \

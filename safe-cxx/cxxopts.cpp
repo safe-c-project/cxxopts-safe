@@ -1,7 +1,7 @@
 // The checked translation unit of the Safe C++ build: compiled with -fsafe-cxx, it holds the only copy of
 // cxxopts.hpp's out-of-class definitions (plain files define CXXOPTS_DECLARATIONS_ONLY and link against it),
 // and instantiates the value templates for the types upstream's tests use, so their bodies are checked too.
-#define CXXOPTS_INLINE
+#define CXXOPTS_COMPILED
 #include "cxxopts.hpp"
 
 #include <cstdint>
