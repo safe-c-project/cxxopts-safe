@@ -12,8 +12,9 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$ROOT/build-gate}
-CXX=${CXX:-$HOME/git/llvm-safe-c-fam/build.snap-port/bin/clang++}
-SAFE_STD=${SAFE_STD:-$HOME/git/llvm-safe-c-fam/safe-cxx-std}
+# CXX: the clang++ of a Safe C release package (https://github.com/safe-c-project/safe-c/releases), bin/clang++.
+CXX=${CXX:?set CXX to the bin/clang++ of a Safe C release package}
+SAFE_STD=${SAFE_STD:-$(dirname "$CXX")/../share/safe-cxx-std}
 SDK=$(xcrun --show-sdk-path)
 CF=(-std=c++20 -isysroot "$SDK" -O1 -g0 -w)
 mkdir -p "$W/up/include"

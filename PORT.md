@@ -52,7 +52,7 @@ templates the file does not use are not counted.
   the parser, help formatting, `wrap_text`) then runs only from the checked object. Inline class members and
   templates are compiled in both: the checked file proves them, but a plain test file may run its own copy, as
   in the yaml-cpp and RE2 ports.
-- Compiler: the frozen snapshot `llvm-safe-c-fam/build.snap-port`, `-std=c++20 -O1`, macOS SDK libc++.
+- Compiler: Safe C at commit `b65c4839` (after v0.5.3), `-std=c++20 -O1`, macOS SDK libc++. Run the gate with `CXX=<package>/bin/clang++ ./safe-cxx-gate.sh`.
 - Counting (`safe-cxx/count.ts`): code lines are non-blank lines that are not only a comment. A line is checked
   when the checked file's preprocessor output contains it, it is not in a `CXXOPTS_UNSAFE` function body, and
   it is not one of the two uninstantiated templates. Lines like `public:` and `};` count as checked, as in the
