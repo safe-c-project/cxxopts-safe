@@ -7,7 +7,8 @@
 #       tests and example compiled plain against it (CXXOPTS_DECLARATIONS_ONLY) with the same libc++ ABI settings.
 # (a) and (b) run with and without CXXOPTS_NO_REGEX; (c) is the no-regex parser (std::regex is not on the Safe C++
 # library list), compared with upstream's no-regex build.
-# `safe-cxx-gate.sh plant` instead plants an off-by-one in the port and requires (c) to refuse it or trap at run time.
+# `safe-cxx-gate.sh plant` instead plants off-by-ones in the port, one at a time, and requires (c) to refuse each or
+# trap at run time.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$ROOT/build-gate}
@@ -75,23 +76,31 @@ run_all() {
 }
 
 if [ "${1:-}" = plant ]; then
-  # An off-by-one in the argv loop: reads one past the last argument.
-  rm -rf "$W/plant"; mkdir -p "$W/plant/include"
-  from='  while (current < args.size())'
-  to='  while (current <= args.size())'
-  n=$(grep -cxF "$from" "$ROOT/include/cxxopts.hpp")
-  [ "$n" -ge 1 ] || fail "plant: pattern not found"
-  awk -v f="$from" -v t="$to" '!done && $0 == f { print t; done = 1; next } { print }' \
-    "$ROOT/include/cxxopts.hpp" > "$W/plant/include/cxxopts.hpp"
-  [ "$(diff "$ROOT/include/cxxopts.hpp" "$W/plant/include/cxxopts.hpp" | grep -c '^>')" = 1 ] \
-    || fail "plant: expected one changed line"
-  if ! build_checked "$W/plant/include" "$W/plant/c"; then
-    echo "plant: refused at compile time ($(cat "$W/plant/c-lib.count"))"; echo "gate plant: PASS"; exit 0
-  fi
-  "$W/plant/c-test" > "$W/plant/run.log" 2>&1; rc=$?
-  grep -m1 -iE 'trap|abort|assert|libc\+\+' "$W/plant/run.log"
-  [ $rc -ge 128 ] || fail "plant: checked build ran to exit $rc without stopping"
-  echo "plant: trapped at run time (exit $rc)"; echo "gate plant: PASS"; exit 0
+  # Off-by-ones, each planted alone. The first reads one argument past the end of the argument vector; the
+  # second reads the string_view one past its end, which a plain build reads as the NUL after the text and
+  # passes every test. Each must be refused when compiled, or stop at run time with SIGTRAP (exit 133: a
+  # bounds check, not a crash), in the checked build.
+  PLANTS=(
+    '  while (current < args.size())|  while (current <= args.size())'
+    "  return i < s.size() ? s[i] : '\\0';|  return i <= s.size() ? s[i] : '\\0';"
+  )
+  k=0
+  for p in "${PLANTS[@]}"; do
+    k=$((k + 1)); from=${p%%|*}; to=${p#*|}
+    D="$W/plant$k"; rm -rf "$D"; mkdir -p "$D/include"
+    [ "$(grep -cxF "$from" "$ROOT/include/cxxopts.hpp")" = 1 ] || fail "plant $k: pattern not found once"
+    F="$from" T="$to" awk '$0 == ENVIRON["F"] { print ENVIRON["T"]; next } { print }' \
+      "$ROOT/include/cxxopts.hpp" > "$D/include/cxxopts.hpp"
+    [ "$(diff "$ROOT/include/cxxopts.hpp" "$D/include/cxxopts.hpp" | grep -c '^>')" = 1 ] \
+      || fail "plant $k: expected one changed line"
+    if ! build_checked "$D/include" "$D/c"; then
+      echo "plant $k: refused at compile time ($(cat "$D/c-lib.count"))"; continue
+    fi
+    "$D/c-test" > "$D/run.log" 2>&1; rc=$?
+    [ $rc = 133 ] || fail "plant $k: checked build exited $rc, not a trap"
+    echo "plant $k: trapped at run time (exit $rc)"
+  done
+  echo "gate plant: PASS ($k plants)"; exit 0
 fi
 
 build_plain "$W/up/include" "$W/a-regex" & p1=$!
