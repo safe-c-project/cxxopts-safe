@@ -71,18 +71,23 @@ THE SOFTWARE.
 
 // CXXOPTS_UNSAFE marks the few functions whose bodies Safe C++ does not check (each says why it is safe),
 // CXXOPTS_UNSAFE_CLASS a trusted class, CXXOPTS_LIFETIMEBOUND what a returned reference borrows, CXXOPTS_VIEW a
-// class that holds a borrow (a view class: the checker keeps it from outliving what it borrows). All are empty
-// outside -fsafe-cxx.
+// class that holds a borrow (a view class: the checker keeps it from outliving what it borrows).
+// CXXOPTS_NULLABLE marks a shared_ptr member that may be empty (others must always hold an object) and
+// CXXOPTS_NONNULL a function that always returns one. All are empty outside -fsafe-cxx.
 #if defined(__SAFE_CXX__)
 #  define CXXOPTS_UNSAFE __unsafe
 #  define CXXOPTS_LIFETIMEBOUND [[clang::lifetimebound]]
 #  define CXXOPTS_VIEW [[gsl::Pointer]]
 #  define CXXOPTS_UNSAFE_CLASS __unsafe
+#  define CXXOPTS_NULLABLE _Nullable
+#  define CXXOPTS_NONNULL _Nonnull
 #else
 #  define CXXOPTS_UNSAFE
 #  define CXXOPTS_LIFETIMEBOUND
 #  define CXXOPTS_VIEW
 #  define CXXOPTS_UNSAFE_CLASS
+#  define CXXOPTS_NULLABLE
+#  define CXXOPTS_NONNULL
 #endif
 
 // Safe C++ wants every scalar field to have a default. Before C++14 a default makes a struct no longer an
@@ -408,8 +413,7 @@ empty(const std::string& s)
 namespace cxxopts {
 
 namespace {
-CXXOPTS_LINKONCE_CONST const std::string LQUOTE("\'");
-CXXOPTS_LINKONCE_CONST const std::string RQUOTE("\'");
+inline std::string quoted(const std::string& s) { return "'" + s + "'"; }
 } // namespace
 
 // GNU GCC with -Weffc++ will issue a warning regarding the upcoming class, we
@@ -438,7 +442,7 @@ class Value : public std::enable_shared_from_this<Value>
   virtual ~Value() = default;
 
   virtual
-  std::shared_ptr<Value>
+  std::shared_ptr<Value> CXXOPTS_NONNULL
   clone() const = 0;
 
   virtual void
@@ -539,7 +543,7 @@ class option_already_exists : public specification
 {
   public:
   explicit option_already_exists(const std::string& option)
-  : specification("Option " + LQUOTE + option + RQUOTE + " already exists")
+  : specification("Option " + quoted(option) + " already exists")
   {
   }
 };
@@ -548,7 +552,7 @@ class invalid_option_format : public specification
 {
   public:
   explicit invalid_option_format(const std::string& format)
-  : specification("Invalid option format " + LQUOTE + format + RQUOTE)
+  : specification("Invalid option format " + quoted(format))
   {
   }
 };
@@ -556,7 +560,7 @@ class invalid_option_format : public specification
 class invalid_option_syntax : public parsing {
   public:
   explicit invalid_option_syntax(const std::string& text)
-  : parsing("Argument " + LQUOTE + text + RQUOTE +
+  : parsing("Argument " + quoted(text) +
             " starts with a - but has incorrect syntax")
   {
   }
@@ -565,7 +569,7 @@ class invalid_option_syntax : public parsing {
 class specified_disabled_args : public parsing {
   public:
   explicit specified_disabled_args(const std::string& text)
-  : parsing("Option " + LQUOTE + text + RQUOTE +
+  : parsing("Option " + quoted(text) +
             " has disabled_args but argument was specified")
   {
   }
@@ -575,7 +579,7 @@ class no_such_option : public parsing
 {
   public:
   explicit no_such_option(const std::string& option)
-  : parsing("Option " + LQUOTE + option + RQUOTE + " does not exist")
+  : parsing("Option " + quoted(option) + " does not exist")
   {
   }
 };
@@ -585,7 +589,7 @@ class missing_argument : public parsing
   public:
   explicit missing_argument(const std::string& option)
   : parsing(
-      "Option " + LQUOTE + option + RQUOTE + " is missing an argument"
+      "Option " + quoted(option) + " is missing an argument"
     )
   {
   }
@@ -596,7 +600,7 @@ class option_requires_argument : public parsing
   public:
   explicit option_requires_argument(const std::string& option)
   : parsing(
-      "Option " + LQUOTE + option + RQUOTE + " requires an argument"
+      "Option " + quoted(option) + " requires an argument"
     )
   {
   }
@@ -611,9 +615,9 @@ class gratuitous_argument_for_option : public parsing
     const std::string& arg
   )
   : parsing(
-      "Option " + LQUOTE + option + RQUOTE +
+      "Option " + quoted(option) +
       " does not take an argument, but argument " +
-      LQUOTE + arg + RQUOTE + " given"
+      quoted(arg) + " given"
     )
   {
   }
@@ -623,7 +627,7 @@ class requested_option_not_present : public parsing
 {
   public:
   explicit requested_option_not_present(const std::string& option)
-  : parsing("Option " + LQUOTE + option + RQUOTE + " not present")
+  : parsing("Option " + quoted(option) + " not present")
   {
   }
 };
@@ -634,7 +638,7 @@ class option_has_no_value : public exception
   explicit option_has_no_value(const std::string& option)
   : exception(
       !option.empty() ?
-      ("Option " + LQUOTE + option + RQUOTE + " has no value") :
+      ("Option " + quoted(option) + " has no value") :
       "Option has no value")
   {
   }
@@ -648,7 +652,7 @@ class incorrect_argument_type : public parsing
     const std::string& arg
   )
   : parsing(
-      "Argument " + LQUOTE + arg + RQUOTE + " failed to parse"
+      "Argument " + quoted(arg) + " failed to parse"
     )
   {
   }
@@ -658,7 +662,7 @@ class incorrect_argument_type : public parsing
 
 
 template <typename T>
-void throw_or_mimic(const std::string& text)
+[[noreturn]] void throw_or_mimic(const std::string& text)
 {
   static_assert(std::is_base_of<std::exception, T>::value,
                 "throw_or_mimic only works on std::exception and "
@@ -1418,16 +1422,9 @@ class abstract_value : public Value
   abstract_value& operator=(const abstract_value&) = default;
 
   abstract_value(const abstract_value& rhs)
+  : m_result(rhs.m_bound ? rhs.m_result : std::make_shared<T>())
+  , m_bound(rhs.m_bound)
   {
-    if (!rhs.m_bound)
-    {
-      m_result = std::make_shared<T>();
-    }
-    else
-    {
-      m_result = rhs.m_result;
-      m_bound = true;
-    }
 
     m_default = rhs.m_default;
     m_implicit = rhs.m_implicit;
@@ -1662,11 +1659,26 @@ class OptionDetails
   : m_short(std::move(short_))
   , m_long(std::move(long_))
   , m_desc(std::move(desc))
-  , m_value(std::move(val))
+  , m_value(non_null_value(std::move(val), m_long.empty() ? m_short : m_long.front()))
   , m_count(0)
   {
     m_hash = std::hash<std::string>{}(essential_name());
   }
+
+  private:
+  // Upstream dereferences an empty value pointer at the first parse() or help(); this refuses it when the
+  // option is added instead, with the error as<T>() gives for an option without a value.
+  static std::shared_ptr<const Value> CXXOPTS_NONNULL
+  non_null_value(std::shared_ptr<const Value> val, const std::string& name)
+  {
+    if (val != nullptr)
+    {
+      return val;
+    }
+    throw_or_mimic<exceptions::option_has_no_value>(name);
+  }
+
+  public:
 
   OptionDetails(const OptionDetails& rhs)
   : m_desc(rhs.m_desc)
@@ -1691,7 +1703,7 @@ class OptionDetails
   }
 
   CXXOPTS_NODISCARD
-  std::shared_ptr<Value>
+  std::shared_ptr<Value> CXXOPTS_NONNULL
   make_storage() const
   {
     return m_value->clone();
@@ -1701,7 +1713,7 @@ class OptionDetails
   // shared_ptr may also own; clone() makes a new object that nothing else owns (standard_value's does, and so
   // must a user's Value), so none can (safe-cxx/asks/02).
   CXXOPTS_NODISCARD
-  CXXOPTS_UNSAFE std::shared_ptr<const Value>
+  CXXOPTS_UNSAFE std::shared_ptr<const Value> CXXOPTS_NONNULL
   make_const_storage() const
   {
     return m_value->clone();
@@ -1782,9 +1794,9 @@ class OptionValue
     const std::string& text
   )
   {
-    ensure_value(details);
+    const Value& value = ensure_value(details);
     ++m_count;
-    m_value->add(text);
+    value.add(text);
     m_details = details;
   }
 
@@ -1795,19 +1807,19 @@ class OptionValue
     const std::string& text
   )
   {
-    ensure_value(details);
+    const Value& value = ensure_value(details);
     ++m_count;
-    m_value->parse(text);
+    value.parse(text);
     m_details = details;
   }
 
   void
   parse_default(const std::shared_ptr<const OptionDetails>& details)
   {
-    ensure_value(details);
-    m_default = true;
     m_details = details;
-    m_value->parse();
+    const Value& value = ensure_value(details);
+    m_default = true;
+    value.parse();
   }
 
   void
@@ -1865,18 +1877,26 @@ CXXOPTS_DIAGNOSTIC_POP
 #endif
 
   private:
-  void
-  ensure_value(const std::shared_ptr<const OptionDetails>& details)
+  // The value, made from the option's details on first use.
+  const Value&
+  ensure_value(const std::shared_ptr<const OptionDetails> CXXOPTS_NONNULL & details)
   {
     if (m_value == nullptr)
     {
       m_value = details->make_const_storage();
     }
+    // Never taken: make_const_storage() does not return an empty pointer, but the checker does not carry an
+    // assigned value's non-null to a _Nullable member, only a test.
+    if (m_value == nullptr)
+    {
+      throw_or_mimic<exceptions::option_has_no_value>(details->essential_name());
+    }
+    return *m_value;
   }
 
 
-  std::shared_ptr<const OptionDetails> m_details{};
-  std::shared_ptr<const Value> m_value{};
+  std::shared_ptr<const OptionDetails> CXXOPTS_NULLABLE m_details{};
+  std::shared_ptr<const Value> CXXOPTS_NULLABLE m_value{};
   std::size_t m_count = 0;
   bool m_default = false;
 };
@@ -2154,7 +2174,7 @@ struct Option
 
   std::string opts_;
   std::string desc_;
-  std::shared_ptr<const Value> value_;
+  std::shared_ptr<const Value> CXXOPTS_NULLABLE value_;
   std::string arg_help_;
 };
 

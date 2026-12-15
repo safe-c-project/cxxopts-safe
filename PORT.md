@@ -10,17 +10,17 @@ tests use, so their bodies are checked too.
 
 | | |
 |---|---|
-| Checked lines of `include/cxxopts.hpp` | **2,261 of 2,779 code lines (81.4%)**, `bun safe-cxx/count.ts` |
-| Not compiled in the checked build | 422 (15.2%): the `std::regex` parser, the ICU (`CXXOPTS_USE_UNICODE`) and no-exceptions branches, compiler-specific macros, `#` lines |
-| In `CXXOPTS_UNSAFE` bodies | 85 lines (3.1%), 11 functions, listed below |
+| Checked lines of `include/cxxopts.hpp` | **2,269 of 2,791 code lines (81.3%)**, `bun safe-cxx/count.ts` |
+| Not compiled in the checked build | 426 (15.3%): the `std::regex` parser, the ICU (`CXXOPTS_USE_UNICODE`) and no-exceptions branches, compiler-specific macros, `#` lines |
+| In `CXXOPTS_UNSAFE` bodies | 85 lines (3.0%), 11 functions, listed below |
 | Templates the checked file never instantiates | 11 lines (0.4%): `stringAppend(String&, Iterator, Iterator)` (now unused), `Options::parse_positional(Iterator, Iterator)` |
 | Upstream tests (`test/options.cpp`, Catch, 56 cases, 415 assertions) | identical output (`-r compact -s`, every assertion) in all five builds: (a) upstream with and without `CXXOPTS_NO_REGEX`, (b) the port plain, both ways, (c) the port checked. All pass |
 | `src/example.cpp`, 8 command lines (help, groups, errors, positionals, `--`) | identical output and exit codes in the same five builds |
 | Upstream's no-exceptions test (`test/no_exceptions.cpp`, C++11, `-fno-exceptions`) | passes on upstream and the port, with and without regex (run by hand, not in the gate) |
 | Planted bugs (`safe-cxx-gate.sh plant`) | 2 of 2 stop with SIGTRAP (exit 133, a bounds check) in the checked build. The same plants in a plain build segfault (exit 139) partway through the tests |
 | Language levels | the port still builds at C++11, 14, 17 and 20 (plain) |
-| Lines changed (`git diff --shortstat upstream -- include/cxxopts.hpp`) | 550 insertions, 305 deletions |
-| Checker errors at the start | 388 in the checked file (no-regex, with the instantiations); 0 now |
+| Lines changed (`git diff --shortstat upstream -- include/cxxopts.hpp`) | 601 insertions, 336 deletions |
+| Checker errors at the start | 388 in the checked file (no-regex, with the instantiations); 0 now (36 on the 2026-12-14 compiler, from the non-null smart pointer member and run-time global rules, fixed) |
 
 ## Choosing the library
 
@@ -52,7 +52,7 @@ templates the file does not use are not counted.
   the parser, help formatting, `wrap_text`) then runs only from the checked object. Inline class members and
   templates are compiled in both: the checked file proves them, but a plain test file may run its own copy, as
   in the yaml-cpp and RE2 ports.
-- Compiler: Safe C at commit `b65c4839` (after v0.5.3), `-std=c++20 -O1`, macOS SDK libc++. Run the gate with `CXX=<package>/bin/clang++ ./safe-cxx-gate.sh`.
+- Compiler: Safe C at commit `b65c4839` (after v0.5.3); rechecked on 2026-12-14 Safe C++ main (`0a02d789`), `-std=c++20 -O1`, macOS SDK libc++. Run the gate with `CXX=<package>/bin/clang++ ./safe-cxx-gate.sh`.
 - Counting (`safe-cxx/count.ts`): code lines are non-blank lines that are not only a comment. A line is checked
   when the checked file's preprocessor output contains it, it is not in a `CXXOPTS_UNSAFE` function body, and
   it is not one of the two uninstantiated templates. Lines like `public:` and `};` count as checked, as in the
@@ -94,7 +94,8 @@ templates the file does not use are not counted.
 | `wrap_text` and the help formatter use iterators and `std::stable_partition` | indices and two vectors (long names keep their order) | lambdas holding iterators by reference; `stable_partition` not listed |
 | map lookups through `find` iterators | `count` then `at` | map iterators are not bounds-checked |
 | `floating_point_parser(text, value, T (*)(const char *, char **))` | `floating_point_parser(text, value)` | a function pointer taking a `char **` |
-| `LQUOTE`, `RQUOTE` mutable globals | `const` | mutable globals |
+| `LQUOTE`, `RQUOTE` `std::string` globals | a `quoted(s)` function | globals built at run time |
+| `shared_ptr` members may be empty | `OptionValue`'s value and details and `Option::value_` are `_Nullable`; `OptionDetails::m_value` and `abstract_value::m_result` always hold an object. Adding an option whose value pointer is empty throws `option_has_no_value` (upstream crashed at the first `parse()` or `help()`); `ensure_value` returns the value it makes; `throw_or_mimic` is `[[noreturn]]` | non-null smart pointer members |
 | GCC diagnostic pragmas | empty under `-fsafe-cxx` | a pragma may not lower a diagnostic |
 
 ## Asks (`safe-cxx/asks/`)
